@@ -165,6 +165,17 @@ tasks:
       - description: "Create the UDS Core Checkpoint Zarf Package"
         cmd: "./uds zarf package create packages/checkpoint-dev --confirm --skip-sbom"
 
+  - name: checkpoint-full-package
+    description: "Create the K3d + Full UDS Core Release Baseline Checkpoint Zarf Package"
+    actions:
+      - task: utils:validate-flavor
+      - description: "Create build output directory"
+        cmd: "mkdir -p build"
+      - description: "Create the Full UDS Core Checkpoint Zarf Package"
+        cmd: "./uds zarf package create packages/checkpoint-full --flavor ${FLAVOR} --confirm --skip-sbom"
+      - description: "Rename flavored package files by removing the flavor suffix"
+        task: utils:rename-flavored-packages
+
   # This task is a wrapper to support --set LAYER=identity-authorization
   - name: single-layer-callable
     actions:

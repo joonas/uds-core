@@ -12,6 +12,12 @@ variables:
     # x-release-please-end
   - name: FLAVOR
     default: upstream
+  - name: USE_UPGRADE_CHECKPOINT
+    description: "Whether to restore a checkpointed full UDS Core release baseline before falling back to full bundle deployment"
+    default: "true"
+  - name: SLIM_CHECKPOINT_TAG
+    description: "OCI tag for the upstream slim checkpoint package"
+    default: "latest"
 
 tasks:
   - name: k3d-standard-bundle
@@ -253,6 +259,108 @@ tasks:
       - description: "Deploy the latest UDS Core package release"
         cmd: ./uds deploy oci://ghcr.io/defenseunicorns/packages/uds/bundles/k3d-core-slim-dev:latest --set INSECURE_ADMIN_PASSWORD_GENERATION=true --confirm --no-progress
 
+  - name: latest-full-checkpoint-release
+    description: "Restore the checkpointed full UDS Core + test resources release cluster, falling back to full bundle + test resources deployment if unavailable"
+    inputs:
+      configFile:
+        description: "UDS_CONFIG file to use if falling back to full bundle deployment"
+        default: "bundles/k3d-standard/uds-upgrade-test-config.yaml"
+    actions:
+      - task: resolve-latest-core-release
+      - description: "Check for and restore the checkpointed full UDS Core release cluster"
+        shell:
+          darwin: bash
+          linux: bash
+        cmd: |
+          set -uo pipefail
+          mkdir -p tmp
+          rm -f tmp/checkpoint-full-restored
+          if [ "${USE_UPGRADE_CHECKPOINT:-true}" = "false" ]; then
+            echo "USE_UPGRADE_CHECKPOINT=false; skipping full checkpoint restore and falling back to bundle deploy."
+            exit 0
+          fi
+          CHECKPOINT_REPO="${TARGET_REPO}/checkpoints/k3d-core-full-dev"
+          CHECKPOINT_REF="oci://${CHECKPOINT_REPO}:${LATEST_VERSION}"
+          echo "Checking for full release checkpoint: ${CHECKPOINT_REF}"
+          if ./uds zarf tools registry ls "${CHECKPOINT_REPO}" 2>/dev/null | grep -Fxq "${LATEST_VERSION}"; then
+            echo "Found full release checkpoint ${CHECKPOINT_REF}; restoring..."
+            if ./uds zarf package deploy "${CHECKPOINT_REF}" \
+              --set-variables K3D_HTTPS_PORT="${UDS_K3D_HTTPS_PORT:-443}" \
+              --confirm; then
+              touch tmp/checkpoint-full-restored
+              echo "Successfully restored full release checkpoint ${CHECKPOINT_REF}."
+            else
+              echo "WARNING: Failed to restore ${CHECKPOINT_REF}; cleaning up partial cluster and falling back to bundle deploy." >&2
+              k3d cluster delete uds >/dev/null 2>&1 || true
+            fi
+          else
+            echo "No full release checkpoint found at ${CHECKPOINT_REF}; falling back to bundle deploy."
+          fi
+      - description: "Record whether full checkpoint restore succeeded"
+        mute: true
+        cmd: |
+          if [ -f tmp/checkpoint-full-restored ]; then
+            rm -f tmp/checkpoint-full-restored
+            echo "true"
+          else
+            echo "false"
+          fi
+        setVariables:
+          - name: FULL_CHECKPOINT_RESTORED
+      - description: "Fallback: deploy latest UDS Core bundle release"
+        if: ${{ ne .variables.FULL_CHECKPOINT_RESTORED "true" }}
+        task: latest-bundle-release
+        with:
+          configFile: ${{ .inputs.configFile }}
+      - description: "Fallback: deploy latest release test resources"
+        if: ${{ ne .variables.FULL_CHECKPOINT_RESTORED "true" }}
+        task: latest-release-test-resources
+
+  - name: latest-slim-checkpoint-release
+    description: "Restore the checkpointed K3d + UDS Core Slim release cluster (upstream only), setting SLIM_CHECKPOINT_RESTORED"
+    actions:
+      - description: "Check for and restore the latest upstream slim release checkpoint"
+        shell:
+          darwin: bash
+          linux: bash
+        cmd: |
+          set -uo pipefail
+          mkdir -p tmp
+          rm -f tmp/checkpoint-slim-restored
+          if [ "${FLAVOR:-upstream}" != "upstream" ]; then
+            echo "Slim checkpoint is only published for upstream flavor (got '${FLAVOR}'); skipping."
+            exit 0
+          fi
+          CHECKPOINT_REPO="ghcr.io/defenseunicorns/dev/uds/checkpoints/k3d-core-slim-dev"
+          CHECKPOINT_TAG="${SLIM_CHECKPOINT_TAG:-latest}"
+          CHECKPOINT_REF="oci://${CHECKPOINT_REPO}:${CHECKPOINT_TAG}"
+          echo "Checking for slim release checkpoint: ${CHECKPOINT_REF}"
+          if ./uds zarf tools registry ls "${CHECKPOINT_REPO}" 2>/dev/null | grep -Fxq "${CHECKPOINT_TAG}"; then
+            echo "Found slim release checkpoint ${CHECKPOINT_REF}; restoring..."
+            if ./uds zarf package deploy "${CHECKPOINT_REF}" \
+              --set-variables K3D_HTTPS_PORT="${UDS_K3D_HTTPS_PORT:-443}" \
+              --confirm; then
+              touch tmp/checkpoint-slim-restored
+              echo "Successfully restored slim release checkpoint ${CHECKPOINT_REF}."
+            else
+              echo "WARNING: Failed to restore ${CHECKPOINT_REF}; cleaning up partial cluster for fallback." >&2
+              k3d cluster delete uds >/dev/null 2>&1 || true
+            fi
+          else
+            echo "No slim release checkpoint found at ${CHECKPOINT_REF}; falling back."
+          fi
+      - description: "Record whether slim checkpoint restore succeeded"
+        mute: true
+        cmd: |
+          if [ -f tmp/checkpoint-slim-restored ]; then
+            rm -f tmp/checkpoint-slim-restored
+            echo "true"
+          else
+            echo "false"
+          fi
+        setVariables:
+          - name: SLIM_CHECKPOINT_RESTORED
+
   - name: standard-package
     actions:
       - description: "Deploy the standard UDS Core zarf package"
@@ -261,4 +369,9 @@ tasks:
   - name: checkpoint-package
     actions:
       - description: "Deploy the checkpoint K3d + UDS Core Slim zarf package"
-        cmd: ./uds zarf package deploy build/zarf-package-k3d-core-slim-dev-${UDS_ARCH}-${VERSION}.tar.zst --confirm
+        cmd: ./uds zarf package deploy build/zarf-package-k3d-core-slim-dev-${UDS_ARCH}-${VERSION}.tar.zst --set-variables K3D_HTTPS_PORT="${UDS_K3D_HTTPS_PORT:-443}" --confirm
+
+  - name: checkpoint-full-package
+    actions:
+      - description: "Deploy the checkpoint K3d + Full UDS Core zarf package"
+        cmd: ./uds zarf package deploy build/zarf-package-k3d-core-full-dev-${UDS_ARCH}-${VERSION}.tar.zst --set-variables K3D_HTTPS_PORT="${UDS_K3D_HTTPS_PORT:-443}" --confirm

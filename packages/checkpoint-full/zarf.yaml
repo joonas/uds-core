@@ -1,0 +1,257 @@
+# Copyright 2026 Defense Unicorns
+# SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-Defense-Unicorns-Commercial
+
+kind: ZarfPackageConfig
+
+metadata:
+  name: k3d-core-full-dev
+  description: "Rehydratable UDS K3d + Full UDS Core Release & Upgrade Test Baseline Checkpoint"
+  authors: "Defense Unicorns - Product"
+  source: https://github.com/defenseunicorns/uds-core
+  # x-release-please-start-version
+  version: "1.20.0"
+  # x-release-please-end
+
+variables:
+  - name: CLUSTER_NAME
+    description: "Name of the cluster"
+    default: "uds"
+  - name: K3D_HTTPS_PORT
+    description: "Host port or bind-address:port mapping for HTTPS (e.g. 443 or 127.0.0.1:443)"
+    default: "443"
+  - name: K3D_EXTRA_ARGS
+    description: "Optionally pass k3d arguments to the default"
+    default: ""
+  - name: NGINX_EXTRA_PORTS
+    description: "Optionally allow more ports through Nginx (combine with K3D_EXTRA_ARGS '-p <port>:<port>@server:*')"
+    default: "[]"
+
+components:
+  - name: flavor-upstream
+    required: true
+    description: "Record upstream flavor metadata for OCI tag separation"
+    only:
+      flavor: upstream
+
+  - name: flavor-unicorn
+    required: true
+    description: "Record unicorn flavor metadata for OCI tag separation"
+    only:
+      flavor: unicorn
+
+  - name: destroy-cluster
+    required: true
+    description: "Optionally destroy the cluster before creating it"
+    actions:
+      onDeploy:
+        before:
+          - cmd: k3d cluster delete ${ZARF_VAR_CLUSTER_NAME}
+            description: "Destroy the cluster"
+          - cmd: |
+              docker volume rm "k3d-${ZARF_VAR_CLUSTER_NAME}-k3s"     >/dev/null 2>&1 || true
+              docker volume rm "k3d-${ZARF_VAR_CLUSTER_NAME}-kubelet" >/dev/null 2>&1 || true
+            description: "Remove checkpoint volumes"
+
+  - name: checkpoint-image
+    required: true
+    description: "Load the checkpointed K3d node image"
+    files:
+      - source: uds-k3d-checkpoint-latest.tar
+        target: uds-k3d-checkpoint-latest.tar
+    actions:
+      onCreate:
+        before:
+          - cmd: CHECKPOINT_IMAGE="ghcr.io/defenseunicorns/uds-core/checkpoint-full:latest" ../checkpoint-dev/checkpoint.sh
+        onSuccess:
+          - cmd: rm -f uds-k3d-checkpoint-latest.tar
+      onDeploy:
+        after:
+          - cmd: docker load < uds-k3d-checkpoint-latest.tar >/dev/null
+            description: "Load the checkpoint image"
+        onSuccess:
+          - cmd: rm -f uds-k3d-checkpoint-latest.tar
+
+  - name: busybox-image
+    required: true
+    description: "Load the helper image used to restore Docker volumes"
+    files:
+      - source: busybox.tar
+        target: busybox.tar
+    actions:
+      onCreate:
+        onSuccess:
+          - cmd: rm -f busybox.tar
+      onDeploy:
+        after:
+          - cmd: docker load < busybox.tar >/dev/null
+            description: "Load the volume restore helper image"
+        onSuccess:
+          - cmd: rm -f busybox.tar
+
+  - name: k3s-volume
+    required: true
+    description: "Restore the checkpointed K3s data volume"
+    files:
+      - source: k3s_data.tar
+        target: k3s_data.tar
+    actions:
+      onCreate:
+        onSuccess:
+          - cmd: rm -f k3s_data.tar
+      onDeploy:
+        after:
+          - cmd: |
+              set -euo pipefail
+              VOL_K3S="k3d-${ZARF_VAR_CLUSTER_NAME}-k3s"
+
+              # Named volumes live inside the Docker VM, so this works on macOS
+              # (Lima, OrbStack, Docker Desktop) without a host bind mount.
+              docker volume create "$VOL_K3S" >/dev/null
+              docker run --rm -i --user root \
+                -v "${VOL_K3S}:/data" \
+                cgr.dev/chainguard/busybox \
+                tar -x -C /data -f - < k3s_data.tar
+            shell:
+              linux: bash
+              darwin: bash
+            description: "Restore the K3s data volume"
+        onSuccess:
+          - cmd: rm -f k3s_data.tar
+
+  - name: kubelet-volume
+    required: true
+    description: "Restore the checkpointed kubelet data volume"
+    files:
+      - source: kubelet_data.tar
+        target: kubelet_data.tar
+    actions:
+      onCreate:
+        onSuccess:
+          - cmd: rm -f kubelet_data.tar
+      onDeploy:
+        after:
+          - cmd: |
+              set -euo pipefail
+              VOL_KUBELET="k3d-${ZARF_VAR_CLUSTER_NAME}-kubelet"
+
+              docker volume create "$VOL_KUBELET" >/dev/null
+              docker run --rm -i --user root \
+                -v "${VOL_KUBELET}:/data" \
+                cgr.dev/chainguard/busybox \
+                tar -x -C /data -f - < kubelet_data.tar
+            shell:
+              linux: bash
+              darwin: bash
+            description: "Restore the kubelet data volume"
+        onSuccess:
+          - cmd: rm -f kubelet_data.tar
+
+  - name: create-cluster
+    required: true
+    description: "Create the K3d cluster w/Full UDS Core pre-installed"
+    actions:
+      onDeploy:
+        after:
+          - cmd: |
+              set -euo pipefail
+              VOL_K3S="k3d-${ZARF_VAR_CLUSTER_NAME}-k3s"
+              VOL_KUBELET="k3d-${ZARF_VAR_CLUSTER_NAME}-kubelet"
+              CHECKPOINT_IMAGE="ghcr.io/defenseunicorns/uds-core/checkpoint-full:latest"
+
+              # Read the cluster token from the restored volume without host
+              # filesystem access.
+              K8S_TOKEN=$(docker run --rm \
+                --user root -v "${VOL_K3S}:/data" cgr.dev/chainguard/busybox \
+                cat /data/server/token)
+
+              # k3d's -v flag accepts volume-name:/path just like docker run.
+              k3d cluster create \
+                -p "80:80@server:*" \
+                -p "${ZARF_VAR_K3D_HTTPS_PORT}:443@server:*" \
+                --api-port 6550 \
+                --k3s-arg "--disable=traefik@server:*" \
+                --k3s-arg "--disable=metrics-server@server:*" \
+                --k3s-arg "--disable=servicelb@server:*" \
+                --k3s-arg "--disable=local-storage@server:*" \
+                --k3s-arg "--token=${K8S_TOKEN}@server:*" \
+                -v "${VOL_K3S}:/var/lib/rancher/k3s@server:*" \
+                -v "${VOL_KUBELET}:/var/lib/kubelet@server:*" \
+                --image "$CHECKPOINT_IMAGE" \
+                ${ZARF_VAR_K3D_EXTRA_ARGS} \
+                ${ZARF_VAR_CLUSTER_NAME}
+            shell:
+              linux: bash
+              darwin: bash
+            description: "Create the cluster"
+
+          - description: Ztunnel to be Healthy
+            wait:
+              cluster:
+                kind: Pod
+                name: app=ztunnel
+                namespace: istio-system
+                condition: Ready
+
+          - description: Keycloak to be Healthy
+            wait:
+              cluster:
+                kind: Pod
+                name: app.kubernetes.io/name=keycloak
+                namespace: keycloak
+                condition: Ready
+
+          - description: Pepr Admission to be Healthy
+            wait:
+              cluster:
+                kind: Pod
+                name: app=pepr-uds-core
+                namespace: pepr-system
+                condition: Ready
+
+          - description: Pepr Watcher to be Healthy
+            wait:
+              cluster:
+                kind: Pod
+                name: app=pepr-uds-core-watcher
+                namespace: pepr-system
+                condition: Ready
+
+          - description: Authservice to be Healthy
+            wait:
+              cluster:
+                kind: Pod
+                name: app.kubernetes.io/name=authservice
+                namespace: authservice
+                condition: Ready
+
+          - description: Loki to be Healthy
+            wait:
+              cluster:
+                kind: Pod
+                name: app.kubernetes.io/name=loki
+                namespace: loki
+                condition: Ready
+
+          - description: Grafana to be Healthy
+            wait:
+              cluster:
+                kind: Pod
+                name: app.kubernetes.io/instance=grafana
+                namespace: grafana
+                condition: Ready
+
+          - description: Prometheus to be Healthy
+            wait:
+              cluster:
+                kind: Pod
+                name: app.kubernetes.io/name=prometheus
+                namespace: monitoring
+                condition: Ready
+
+          - description: Velero to be Healthy
+            wait:
+              cluster:
+                kind: Deployment
+                name: velero
+                namespace: velero
+                condition: Available

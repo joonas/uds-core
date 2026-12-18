@@ -7,7 +7,10 @@ name: Checkpoint UDS Core
 permissions:
   contents: read # Allows reading the content of the repository.
   packages: read # Allows reading the content of the repository's packages.
-  id-token: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 on:
   pull_request:
@@ -16,6 +19,7 @@ on:
     types: [milestoned, labeled, opened, reopened, synchronize]
     paths:
       - packages/checkpoint-dev/**
+      - packages/checkpoint-full/**
       - .github/workflows/checkpoint**
       - tasks/test.yaml
       - "!**/*.md"
@@ -25,14 +29,23 @@ on:
       - "!**.svg"
   # triggered by release.yaml
   workflow_call:
+    secrets:
+      CHAINGUARD_IDENTITY:
+        required: false
 
 jobs:
   routing:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     outputs:
       run_full_tests: ${{ steps.test-routing.outputs.run_full_tests }}
+      run_slim: ${{ steps.targets.outputs.run_slim }}
+      run_full: ${{ steps.targets.outputs.run_full }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
 
       - name: Compute test routing
         id: test-routing
@@ -42,13 +55,39 @@ jobs:
           base_ref: ${{ github.base_ref }}
           head_ref: ${{ github.head_ref }}
 
+      - name: Detect checkpoint targets
+        id: targets
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${EVENT_NAME}" != "pull_request" ]; then
+            echo "run_slim=true" >> "$GITHUB_OUTPUT"
+            echo "run_full=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          CHANGED=$(git diff --name-only "origin/${BASE_REF}...HEAD")
+          RUN_SLIM=false
+          RUN_FULL=false
+          if printf '%s\n' "${CHANGED}" | grep -Eq '^(packages/checkpoint-dev/|\.github/workflows/checkpoint|tasks/test\.yaml$)'; then
+            RUN_SLIM=true
+          fi
+          if printf '%s\n' "${CHANGED}" | grep -Eq '^(packages/checkpoint-full/|packages/checkpoint-dev/checkpoint\.sh$|\.github/workflows/checkpoint)'; then
+            RUN_FULL=true
+          fi
+          echo "run_slim=${RUN_SLIM}" >> "$GITHUB_OUTPUT"
+          echo "run_full=${RUN_FULL}" >> "$GITHUB_OUTPUT"
+
   checkpoint:
     needs: routing
-    if: ${{ needs.routing.outputs.run_full_tests == 'true' }}
+    if: ${{ needs.routing.outputs.run_full_tests == 'true' && needs.routing.outputs.run_slim == 'true' }}
     strategy:
       matrix:
         architecture: [amd64, arm64]
     runs-on: ${{ matrix.architecture == 'arm64' && 'uds-ubuntu-24-arm64-4-core' || 'uds-ubuntu-big-boy-4-core' }}
+    timeout-minutes: 45
     name: UDS Core Checkpoint
 
     permissions:
@@ -59,6 +98,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Check renovate readiness
         if: startsWith(github.event.pull_request.head.ref, 'renovate/') # Only call for Renovate PRs
@@ -114,11 +155,14 @@ jobs:
     needs: checkpoint
     if: ${{ github.event_name != 'pull_request' }}
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: read
       packages: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Environment setup
         uses: ./.github/actions/setup
@@ -127,3 +171,98 @@ jobs:
 
       - name: Tag Checkpoint Package as Latest
         run: uds run -f tasks/publish.yaml checkpoint-latest --no-progress
+
+  checkpoint-full:
+    needs: routing
+    if: ${{ needs.routing.outputs.run_full_tests == 'true' && needs.routing.outputs.run_full == 'true' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        architecture: ${{ fromJSON(github.event_name == 'pull_request' && '["amd64"]' || '["amd64", "arm64"]') }}
+        flavor: ${{ fromJSON(github.event_name == 'pull_request' && '["upstream"]' || '["upstream", "unicorn"]') }}
+    runs-on: ${{ matrix.architecture == 'arm64' && 'uds-ubuntu-24-arm64-4-core' || 'uds-ubuntu-big-boy-8-core' }}
+    timeout-minutes: 60
+    name: UDS Core Full Checkpoint (${{ matrix.flavor }}, ${{ matrix.architecture }})
+
+    permissions:
+      contents: read
+      packages: write
+      id-token: write # This is needed for OIDC federation.
+      pull-requests: write # Allows writing to pull requests (needed for renovate-readiness)
+
+    env:
+      FLAVOR: ${{ matrix.flavor }}
+      ZARF_ARCHITECTURE: ${{ matrix.architecture }}
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check renovate readiness
+        if: startsWith(github.event.pull_request.head.ref, 'renovate/') # Only call for Renovate PRs
+        uses: ./.github/actions/renovate-readiness
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Environment setup
+        uses: ./.github/actions/setup
+        with:
+          ghToken: ${{ secrets.GITHUB_TOKEN }}
+          chainguardIdentity: ${{ (matrix.flavor == 'unicorn') && secrets.CHAINGUARD_IDENTITY || '' }}
+
+      - name: Deploy K3d + Latest UDS Core Full Bundle and Test Resources
+        run: |
+          uds run -f tasks/deploy.yaml latest-bundle-release --set FLAVOR="${FLAVOR}" --no-progress
+          uds run -f tasks/deploy.yaml latest-release-test-resources --set FLAVOR="${FLAVOR}" --no-progress
+
+      - name: Create Full Checkpoint Package
+        run: |
+          uds run -f tasks/create.yaml checkpoint-full-package --set FLAVOR="${FLAVOR}" --no-progress
+
+      - name: Deploy Full Checkpoint Package
+        run: |
+          uds run -f tasks/deploy.yaml checkpoint-full-package --no-progress
+
+      - name: Validate Restored Full Checkpoint
+        continue-on-error: ${{ matrix.architecture == 'arm64' }}
+        run: |
+          uds run -f tasks/test.yaml validate-packages --no-progress
+
+      - name: Debug Output
+        if: always()
+        uses: ./.github/actions/debug-output
+
+      - name: Publish Full Checkpoint Package
+        if: ${{ github.event_name != 'pull_request' }}
+        run: uds run -f tasks/publish.yaml checkpoint-full-package --set FLAVOR="${FLAVOR}" --no-progress
+
+      - name: Save logs
+        if: always()
+        uses: ./.github/actions/save-logs
+        continue-on-error: true
+        with:
+          suffix: -full-${{ matrix.flavor }}-${{ matrix.architecture }}
+
+  tag-checkpoint-full-latest:
+    needs: checkpoint-full
+    if: ${{ github.event_name != 'pull_request' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Environment setup
+        uses: ./.github/actions/setup
+        with:
+          ghToken: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Tag Full Checkpoint Packages as Latest
+        run: |
+          uds run -f tasks/publish.yaml checkpoint-full-latest --set FLAVOR=upstream --no-progress
+          uds run -f tasks/publish.yaml checkpoint-full-latest --set FLAVOR=unicorn --no-progress

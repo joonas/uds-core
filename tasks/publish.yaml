@@ -81,6 +81,23 @@ tasks:
           pkgPath="ghcr.io/defenseunicorns/dev/uds/checkpoints/k3d-core-slim-dev"
           ./uds zarf tools registry copy ${pkgPath}:${VERSION} ${pkgPath}:latest
 
+  - name: checkpoint-full-package
+    description: "Publish the full UDS Core checkpoint package"
+    actions:
+      - task: utils:determine-repo
+      - description: "Publish the full checkpoint package for the current UDS_ARCH and FLAVOR"
+        cmd: |
+          ./uds zarf package publish build/zarf-package-k3d-core-full-dev-${UDS_ARCH}-${VERSION}.tar.zst oci://${TARGET_REPO}/checkpoints --retries 3
+
+  - name: checkpoint-full-latest
+    description: "Tag the latest full UDS Core checkpoint package"
+    actions:
+      - task: utils:determine-repo
+      - description: "Tag the multi-architecture full checkpoint package as latest for the flavor"
+        cmd: |
+          pkgPath="${TARGET_REPO}/checkpoints/k3d-core-full-dev"
+          ./uds zarf tools registry copy ${pkgPath}:${VERSION}-${FLAVOR} ${pkgPath}:latest-${FLAVOR}
+
   - name: bundles
     description: "Publish UDS Bundles"
     actions:

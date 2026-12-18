@@ -4,8 +4,8 @@
 
 set -euo pipefail
 
-K3S_CONTAINER="k3d-uds-server-0"
-IMAGE_NAME="ghcr.io/defenseunicorns/uds-core/checkpoint:latest"
+K3S_CONTAINER="${K3S_CONTAINER:-k3d-uds-server-0}"
+IMAGE_NAME="${CHECKPOINT_IMAGE:-ghcr.io/defenseunicorns/uds-core/checkpoint:latest}"
 
 # Verify the cluster is running before we start.
 CONTAINER_ID=$(docker ps -qf "name=^${K3S_CONTAINER}$")

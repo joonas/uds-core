@@ -5,6 +5,9 @@ variables:
   - name: EXCLUDED_PACKAGES
     description: A comma separated string of packages to be excluded from validation and e2e tests.
     default: ""
+  - name: USE_SLIM_CHECKPOINT
+    description: Opt in to restoring the latest upstream slim checkpoint for single-layer tests when base and identity-authorization are unchanged.
+    default: "false"
 
 includes:
   - create: ./create.yaml
@@ -47,14 +50,44 @@ tasks:
 
   - name: layer-dependencies
     description: "Sets up a k3d cluster and deploys dependencies for the given layer"
+    inputs:
+      use_slim_checkpoint:
+        description: "Opt in to restoring the latest upstream slim checkpoint instead of building base/idam dependencies from source"
+        default: ${USE_SLIM_CHECKPOINT}
     actions:
+      - description: "Determine whether the slim checkpoint can satisfy dependencies for this layer"
+        shell:
+          darwin: bash
+          linux: bash
+        mute: true
+        cmd: |
+          if [ "${{ .inputs.use_slim_checkpoint }}" = "true" ] && [ "${FLAVOR:-upstream}" = "upstream" ]; then
+            case "${LAYER}" in
+              crds|base|identity-authorization) echo "false" ;;
+              *) echo "true" ;;
+            esac
+          else
+            echo "false"
+          fi
+        setVariables:
+          - name: CAN_USE_SLIM_CHECKPOINT
+      - task: deploy:latest-slim-checkpoint-release
+        if: ${{ eq .variables.CAN_USE_SLIM_CHECKPOINT "true" }}
       - task: setup:k3d-test-cluster
+        if: ${{ ne .variables.SLIM_CHECKPOINT_RESTORED "true" }}
       - cmd: ./uds zarf tools yq '.metadata.x-uds-dependencies.[]' packages/${LAYER}/zarf.yaml 2>/dev/null
         mute: true
         setVariables:
           - name: LAYER_DEPS
-      - cmd: |
+      - shell:
+          darwin: bash
+          linux: bash
+        cmd: |
           for dep in $LAYER_DEPS; do
+            if [ "${SLIM_CHECKPOINT_RESTORED:-false}" = "true" ] && { [ "$dep" = "base" ] || [ "$dep" = "identity-authorization" ]; }; then
+              echo "Skipping ${dep} dependency (already present in restored slim checkpoint)."
+              continue
+            fi
             ./uds run -f tasks/test.yaml single-layer --set LAYER=$dep --set FLAVOR=${FLAVOR} --no-progress
           done
 
@@ -301,10 +334,18 @@ tasks:
         default: "bundles/k3d-standard/uds-upgrade-test-config.yaml"
     description: "Test an upgrade from the latest released UDS Core package to current branch"
     actions:
+      # Use the checkpointed release baseline (full core + test resources) when using the default
+      # upgrade config; automatically falls back to full bundle + test resources deployment if unavailable.
+      - task: deploy:latest-full-checkpoint-release
+        if: ${{ eq .inputs.configFile "bundles/k3d-standard/uds-upgrade-test-config.yaml" }}
+        with:
+          configFile: ${{ .inputs.configFile }}
       - task: deploy:latest-bundle-release
+        if: ${{ ne .inputs.configFile "bundles/k3d-standard/uds-upgrade-test-config.yaml" }}
         with:
           configFile: ${{ .inputs.configFile }}
       - task: deploy:latest-release-test-resources
+        if: ${{ ne .inputs.configFile "bundles/k3d-standard/uds-upgrade-test-config.yaml" }}
       - task: upgrade-existing
 
   - name: uds-core-upgrade-legacy
