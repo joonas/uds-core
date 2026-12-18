@@ -1,0 +1,92 @@
+# Copyright 2026 Defense Unicorns
+# SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-Defense-Unicorns-Commercial
+
+name: Build packages
+
+on:
+  workflow_call:
+    inputs:
+      flavor:
+        type: string
+        description: "Flavor of UDS Core packages to build (upstream or unicorn)"
+        required: true
+      packages:
+        type: string
+        description: "JSON array of packages selected for PR testing"
+        required: true
+    secrets:
+      CHAINGUARD_IDENTITY:
+        required: false
+
+permissions: {}
+
+concurrency:
+  group: build-packages-${{ inputs.flavor }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash -e -o pipefail {0}
+
+jobs:
+  build:
+    name: Build (${{ inputs.flavor }})
+    runs-on: uds-ubuntu-big-boy-8-core
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write # Needed for OIDC federation with Chainguard.
+      packages: read # Needed for reading published GHCR packages.
+    env:
+      FLAVOR: ${{ inputs.flavor }}
+      ZARF_ARCHITECTURE: amd64
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Environment setup
+        uses: ./.github/actions/setup
+        with:
+          ghToken: ${{ secrets.GITHUB_TOKEN }}
+          chainguardIdentity: ${{ (inputs.flavor == 'unicorn') && secrets.CHAINGUARD_IDENTITY || '' }}
+
+      - name: Determine artifacts to build
+        id: plan
+        env:
+          PACKAGES: ${{ inputs.packages }}
+        run: |
+          has_single_layers=$(jq -r 'any(.[]; . != "all")' <<< "$PACKAGES")
+          echo "has_single_layers=${has_single_layers}" >> "$GITHUB_OUTPUT"
+          echo "Selected packages: ${PACKAGES} (has_single_layers=${has_single_layers})"
+
+      - name: Build functional layers and UDS CLI Next bundle
+        run: uds run -f tasks/create.yaml k3d-standard-bundle-next --with create_options="--skip-sbom" --set FLAVOR="$FLAVOR" --no-progress
+
+      - name: Build base-shim bundle for single-layer tests
+        if: ${{ steps.plan.outputs.has_single_layers == 'true' }}
+        run: uds create bundles/base-shim --confirm --no-progress --architecture="$ZARF_ARCHITECTURE"
+
+      - name: Upload UDS CLI Next bundle
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: uds-core-bundle-next-${{ inputs.flavor }}
+          path: bundles/k3d-standard-next/uds-bundle-k3d-core-demo-next-*.tar.zst
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+
+      - name: Upload functional layer packages
+        if: ${{ steps.plan.outputs.has_single_layers == 'true' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: uds-core-layers-${{ inputs.flavor }}
+          path: |
+            build/zarf-package-core-*.tar.zst
+            !build/zarf-package-core-base-*.tar.zst
+            bundles/base-shim/uds-bundle-base-shim-*.tar.zst
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error

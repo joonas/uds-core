@@ -40,6 +40,11 @@ on:
         description: "Exact K3s version for values tests"
         required: false
         default: ""
+      use_prebuilt:
+        type: boolean
+        description: "Reuse prebuilt package/bundle artifacts instead of building in the test job"
+        required: false
+        default: false
     secrets:
       CHAINGUARD_IDENTITY:
         required: false
@@ -67,23 +72,50 @@ jobs:
         uses: ./.github/actions/setup
         with:
           ghToken: ${{ secrets.GITHUB_TOKEN }}
-          chainguardIdentity: ${{ (inputs.flavor == 'unicorn') && secrets.CHAINGUARD_IDENTITY || '' }}
+          chainguardIdentity: ${{ (inputs.flavor == 'unicorn' && !inputs.use_prebuilt) && secrets.CHAINGUARD_IDENTITY || '' }}
+
+      - name: Download prebuilt UDS CLI Next bundle
+        if: ${{ inputs.use_prebuilt && inputs.package == 'all' && inputs.test_type != 'values' }}
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: uds-core-bundle-next-${{ inputs.flavor }}
+          path: bundles/k3d-standard-next
+
+      - name: Download prebuilt functional layer packages
+        if: ${{ inputs.use_prebuilt && inputs.package != 'all' }}
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: uds-core-layers-${{ inputs.flavor }}
+          path: .
 
       - name: Test a single layer package
         if: ${{ inputs.package != 'all' && inputs.test_type == 'install' }}
-        run: uds run test-single-layer --set FLAVOR=${{ inputs.flavor }} --set LAYER=${{ inputs.package }} --no-progress
+        env:
+          FLAVOR: ${{ inputs.flavor }}
+          LAYER: ${{ inputs.package }}
+          SKIP_CREATE: ${{ inputs.use_prebuilt && 'true' || 'false' }}
+        run: uds run test:test-single-layer --set FLAVOR="$FLAVOR" --set LAYER="$LAYER" --with skip_create="$SKIP_CREATE" --no-progress
 
       - name: Test UDS Core Install
         if: ${{ inputs.package == 'all' && inputs.test_type == 'install' }}
-        run: uds run test:uds-core-e2e --set FLAVOR=${{ inputs.flavor }} --no-progress
+        env:
+          FLAVOR: ${{ inputs.flavor }}
+          SKIP_CREATE: ${{ inputs.use_prebuilt && 'true' || 'false' }}
+        run: uds run test:uds-core-e2e --set FLAVOR="$FLAVOR" --with skip_create="$SKIP_CREATE" --no-progress
 
       - name: Test UDS Core Upgrade
         if: ${{ inputs.package == 'all' && inputs.test_type == 'upgrade' }}
-        run: uds run test-uds-core-upgrade --set FLAVOR=${{ inputs.flavor }} --no-progress
+        env:
+          FLAVOR: ${{ inputs.flavor }}
+          SKIP_CREATE: ${{ inputs.use_prebuilt && 'true' || 'false' }}
+        run: uds run test:uds-core-upgrade --set FLAVOR="$FLAVOR" --with skip_create="$SKIP_CREATE" --no-progress
 
       - name: Test UDS Core values deploy equivalency
         if: ${{ inputs.package == 'all' && inputs.test_type == 'values' }}
-        run: uds run test:uds-core-values-e2e --set FLAVOR=${{ inputs.flavor }} --with k3s_version=${{ inputs.k3s_version }} --no-progress
+        env:
+          FLAVOR: ${{ inputs.flavor }}
+          K3S_VERSION: ${{ inputs.k3s_version }}
+        run: uds run test:uds-core-values-e2e --set FLAVOR="$FLAVOR" --with k3s_version="$K3S_VERSION" --no-progress
 
       - name: Debug Output
         if: ${{ always() }}

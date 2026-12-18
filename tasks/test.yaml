@@ -33,8 +33,12 @@ tasks:
       create_options:
         default: "--skip-sbom"
         description: "Additional options passed in when creating Zarf packages. Defaults to: --skip-sbom"
+      skip_create:
+        default: "false"
+        description: "Skip creating the Zarf package and deploy an existing prebuilt artifact instead"
     actions:
       - task: create:single-layer
+        if: ${{ ne .inputs.skip_create "true" }}
         with:
           layer: ${LAYER}
           create_options: ${{ .inputs.create_options }}
@@ -47,6 +51,10 @@ tasks:
 
   - name: layer-dependencies
     description: "Sets up a k3d cluster and deploys dependencies for the given layer"
+    inputs:
+      skip_create:
+        default: "false"
+        description: "Skip creating dependency Zarf packages and deploy existing prebuilt artifacts instead"
     actions:
       - task: setup:k3d-test-cluster
       - cmd: ./uds zarf tools yq '.metadata.x-uds-dependencies.[]' packages/${LAYER}/zarf.yaml 2>/dev/null
@@ -55,8 +63,22 @@ tasks:
           - name: LAYER_DEPS
       - cmd: |
           for dep in $LAYER_DEPS; do
-            ./uds run -f tasks/test.yaml single-layer --set LAYER=$dep --set FLAVOR=${FLAVOR} --no-progress
+            ./uds run -f tasks/test.yaml single-layer --set LAYER=$dep --set FLAVOR=${FLAVOR} --with skip_create=${{ .inputs.skip_create }} --no-progress
           done
+
+  - name: test-single-layer
+    description: "Deploys k3d cluster, layer dependencies, and the provided layer (based on LAYER variable)"
+    inputs:
+      skip_create:
+        default: "false"
+        description: "Skip creating Zarf packages and deploy existing prebuilt artifacts instead"
+    actions:
+      - task: layer-dependencies
+        with:
+          skip_create: ${{ .inputs.skip_create }}
+      - task: single-layer
+        with:
+          skip_create: ${{ .inputs.skip_create }}
 
   - name: validate-packages
     description: "Validate all packages"
@@ -166,8 +188,13 @@ tasks:
 
   - name: uds-core
     description: "Build and test UDS Core with UDS CLI Next bundle workflow"
+    inputs:
+      skip_create:
+        default: "false"
+        description: "Skip creating the UDS CLI Next bundle and deploy an existing prebuilt artifact instead"
     actions:
       - task: create:k3d-standard-bundle-next
+        if: ${{ ne .inputs.skip_create "true" }}
         with:
           create_options: "--skip-sbom"
       - task: deploy:k3d-standard-bundle-next
@@ -193,8 +220,14 @@ tasks:
 
   - name: uds-core-e2e
     description: "Build and test UDS Core e2e"
+    inputs:
+      skip_create:
+        default: "false"
+        description: "Skip creating the UDS CLI Next bundle and deploy an existing prebuilt artifact instead"
     actions:
       - task: uds-core
+        with:
+          skip_create: ${{ .inputs.skip_create }}
       - task: e2e-tests
 
   - name: uds-core-legacy-e2e
@@ -299,6 +332,9 @@ tasks:
       configFile:
         description: "UDS_CONFIG file to use for the latest release deployment"
         default: "bundles/k3d-standard/uds-upgrade-test-config.yaml"
+      skip_create:
+        default: "false"
+        description: "Skip creating the UDS CLI Next bundle and deploy an existing prebuilt artifact instead"
     description: "Test an upgrade from the latest released UDS Core package to current branch"
     actions:
       - task: deploy:latest-bundle-release
@@ -306,6 +342,8 @@ tasks:
           configFile: ${{ .inputs.configFile }}
       - task: deploy:latest-release-test-resources
       - task: upgrade-existing
+        with:
+          skip_create: ${{ .inputs.skip_create }}
 
   - name: uds-core-upgrade-legacy
     inputs:
@@ -327,9 +365,13 @@ tasks:
       configFile:
         description: "UDS CLI Next config file to use for the upgrade deployment"
         default: "bundles/k3d-standard-next/config-upgrade.uds.hcl"
+      skip_create:
+        default: "false"
+        description: "Skip creating the UDS CLI Next bundle and deploy an existing prebuilt artifact instead"
     description: "Upgrade phase only: builds and deploys current branch over an existing installation with UDS CLI Next. Run deploy:latest-bundle-release and deploy:latest-release-test-resources first."
     actions:
       - task: create:k3d-standard-bundle-next
+        if: ${{ ne .inputs.skip_create "true" }}
         with:
           create_options: "--skip-sbom"
       - task: test-resources:cleanup-udp-expose
